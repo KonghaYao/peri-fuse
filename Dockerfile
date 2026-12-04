@@ -51,7 +51,9 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
 
 # ---------- bun ----------
 # Source stage for the pinned Bun binary copied into the runtime image.
-FROM oven/bun:1.4.2-debian AS bun
+# 1.4.2 crashes with SIGBUS on long-running bun:sqlite workloads; 1.4.3/1.4.4
+# are the upstream stability releases (see docs/issues/).
+FROM oven/bun:1.4.4-debian AS bun
 
 # ---------- runtime ----------
 FROM node:22-bookworm-slim AS runtime

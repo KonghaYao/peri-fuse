@@ -69,7 +69,7 @@ describe("Docker Bun runtime", () => {
     const dockerfile = readFileSync(resolve(repoRoot, "Dockerfile"), "utf8");
     const bunStage = dockerfile
       .split(/^FROM /m)
-      .find((stage) => /^oven\/bun:1\.4\.2-debian AS bun\n/.test(stage));
+      .find((stage) => /^oven\/bun:1\.4\.4-debian AS bun\n/.test(stage));
     expect(bunStage).toBeDefined();
   });
 });

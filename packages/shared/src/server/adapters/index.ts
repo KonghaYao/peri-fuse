@@ -30,6 +30,7 @@ export {
   TRACE_METRICS_GROSS_INPUT_TOKENS_SQL,
 } from "./sqlite-telemetry-adapter";
 export {
+  clearTelemetryQueryFailure,
   TelemetryQueryError,
   throwIfTelemetryQueryFailed,
   withTelemetryQuerySignal,

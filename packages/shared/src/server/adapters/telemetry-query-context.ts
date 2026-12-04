@@ -63,6 +63,16 @@ export function recordTelemetryQueryError(error: unknown): void {
   if (context?.active && error instanceof TelemetryQueryError) context.failure ??= error;
 }
 
+/**
+ * Drop the recorded failure after a deliberate degradation retry succeeds.
+ * Without this, the outer response cache would still reject the request even
+ * though the retry produced a valid (IO-less) result.
+ */
+export function clearTelemetryQueryFailure(): void {
+  const context = queryContext.getStore();
+  if (context) context.failure = undefined;
+}
+
 /** Resource failures are explicit so HTTP callers can distinguish them from query bugs. */
 export class TelemetryQueryError extends Error {
   constructor(

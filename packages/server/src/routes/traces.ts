@@ -18,7 +18,7 @@ import {
   TRACE_FIELD_GROUPS,
   traceException,
 } from "@peri-fuse/shared/src/server";
-import { getTelemetryDB } from "@peri-fuse/shared/src/server/adapters";
+import { clearTelemetryQueryFailure, getTelemetryDB } from "@peri-fuse/shared/src/server/adapters";
 import Decimal from "decimal.js";
 import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { Hono } from "hono";
@@ -134,25 +134,45 @@ app.get("/api/public/traces/metrics", authMiddleware, responseCache(2_000), asyn
       params[`id${i}`] = id;
     });
 
-    const [traceRows, obsRows] = await Promise.all([
-      db.query<Record<string, unknown>>({
-        query: `
-          SELECT ${traceProjection}
-          FROM traces
-          WHERE project_id = @projectId AND id IN (${placeholders}) AND is_deleted = 0
-        `,
-        params,
-      }),
-      db.query<Record<string, unknown>>({
-        query: `
-          SELECT trace_id, level, start_time, end_time, usage_details,
-                 cost_details, total_cost
-          FROM observations
-          WHERE project_id = @projectId AND trace_id IN (${placeholders}) AND is_deleted = 0
-        `,
-        params,
-      }),
-    ]);
+    // IO 预览/正文可能超过单次查询的 64MB 解码预算（整页 trace 的正文很大）。
+    // 超限时重试 metrics-only 投影：指标仍可用，IO 预览留空，而不是让整个
+    // traces 表格请求失败。清除失败上下文，避免 responseCache 再次抛出。
+    const loadRows = (projection: string) =>
+      Promise.all([
+        db.query<Record<string, unknown>>({
+          query: `
+            SELECT ${projection}
+            FROM traces
+            WHERE project_id = @projectId AND id IN (${placeholders}) AND is_deleted = 0
+          `,
+          params,
+        }),
+        db.query<Record<string, unknown>>({
+          query: `
+            SELECT trace_id, level, start_time, end_time, usage_details,
+                   cost_details, total_cost
+            FROM observations
+            WHERE project_id = @projectId AND trace_id IN (${placeholders}) AND is_deleted = 0
+          `,
+          params,
+        }),
+      ]);
+    let traceRows: Record<string, unknown>[];
+    let obsRows: Record<string, unknown>[];
+    try {
+      [traceRows, obsRows] = await loadRows(traceProjection);
+    } catch (error) {
+      if (
+        traceProjection !== "id" &&
+        (error as { code?: unknown } | null)?.code === "RESULT_LIMIT"
+      ) {
+        clearTelemetryQueryFailure();
+        logger.warn("[lite-server] traces/metrics IO limit exceeded; retrying metrics-only");
+        [traceRows, obsRows] = await loadRows("id");
+      } else {
+        throw error;
+      }
+    }
 
     const ioByTrace = new Map<string, { input: unknown; output: unknown; metadata: unknown }>();
     for (const row of traceRows) {

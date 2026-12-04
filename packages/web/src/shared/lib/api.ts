@@ -149,7 +149,10 @@ export function healthCheck(): Promise<{ status: string }> {
 }
 
 export function listTraces(params: TraceListParams = {}): Promise<Paged<Trace>> {
-  return request<Paged<Trace>>(`/api/public/traces${toQueryString({ ...params })}`);
+  // Lite traces table: the list supplies row identities only; IO previews come
+  // from the per-page metrics query. Hydrating full IO here would decode tens
+  // of MB per page and hit the telemetry result budget (413).
+  return request<Paged<Trace>>(`/api/public/traces${toQueryString({ fields: "core", ...params })}`);
 }
 
 export function getTrace(traceId: string): Promise<TraceWithDetails> {

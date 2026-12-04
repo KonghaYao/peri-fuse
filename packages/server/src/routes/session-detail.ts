@@ -1,7 +1,15 @@
 /** Session detail keeps the SDK default and offers bounded trace pages for the dashboard. */
 import { LangfuseNotFoundError } from "@peri-fuse/shared";
-import { convertObservation, liteGetObservationsForTraces } from "@peri-fuse/shared/src/server";
-import { getTelemetryDB, TelemetryQueryError } from "@peri-fuse/shared/src/server/adapters";
+import {
+  convertObservation,
+  liteGetObservationsForTraces,
+  logger,
+} from "@peri-fuse/shared/src/server";
+import {
+  clearTelemetryQueryFailure,
+  getTelemetryDB,
+  TelemetryQueryError,
+} from "@peri-fuse/shared/src/server/adapters";
 import { Hono } from "hono";
 import { z } from "zod";
 import { authMiddleware, type LiteServerEnv } from "../auth";
@@ -50,7 +58,11 @@ app.get("/api/public/sessions/:sessionId", authMiddleware, responseCache(2_000),
   if (!parsed.success) {
     return c.json({ message: "Invalid request data", error: parsed.error.issues }, 400);
   }
-  const { includeObservations, includeIo } = parsed.data;
+  const { includeObservations } = parsed.data;
+  // 大 session 的整页 IO 可能超过单次查询的 64MB 解码预算。降级后置 false，
+  // 让后续 observations 查询也不再携带 IO。
+  let includeIo = parsed.data.includeIo;
+  let traceIoLoaded = includeIo;
   const paged = parsed.data.page !== undefined || parsed.data.limit !== undefined;
   const page = parsed.data.page ?? 1;
   const limit = parsed.data.limit ?? 50;
@@ -64,20 +76,17 @@ app.get("/api/public/sessions/:sessionId", authMiddleware, responseCache(2_000),
     total_cost: number;
     total_tokens: number;
   }>({
-    query: `WITH costs AS (
-        SELECT o.trace_id,
-          SUM(COALESCE(o.total_cost, json_extract(o.cost_details, '$.total'), 0)) AS total,
-          SUM(COALESCE(json_extract(o.cost_details, '$.input'), 0) +
-            COALESCE(json_extract(o.cost_details, '$.output'), 0)) AS fallback
-        FROM observations o JOIN traces t ON t.id = o.trace_id AND t.project_id = o.project_id
-        WHERE t.project_id = @projectId AND t.session_id = @sessionId
-          AND t.is_deleted = 0 AND o.is_deleted = 0 GROUP BY o.trace_id
-      ) SELECT COUNT(*) AS count, MIN(t.timestamp) AS first, MAX(t.timestamp) AS last,
-      COALESCE(SUM(CASE WHEN costs.total > 0 THEN costs.total
-        WHEN costs.fallback > 0 THEN costs.fallback ELSE 0 END), 0) AS total_cost,
-      COALESCE(SUM(tm.total_tokens), 0) AS total_tokens
-      FROM traces t LEFT JOIN trace_metrics tm ON tm.project_id = t.project_id AND tm.trace_id = t.id
-      LEFT JOIN costs ON costs.trace_id = t.id
+    // trace_metrics is ingestion-maintained from the same observation SQL, so
+    // aggregating one row per trace replaces a multi-second JSON scan over
+    // every span in the session.
+    query: `SELECT COUNT(*) AS count, MIN(t.timestamp) AS first, MAX(t.timestamp) AS last,
+      COALESCE(SUM(CASE WHEN COALESCE(tm.total_cost, 0) > 0 THEN tm.total_cost
+        WHEN COALESCE(tm.input_cost, 0) + COALESCE(tm.output_cost, 0) > 0
+          THEN COALESCE(tm.input_cost, 0) + COALESCE(tm.output_cost, 0)
+        ELSE 0 END), 0) AS total_cost,
+      COALESCE(SUM(COALESCE(tm.total_tokens, 0)), 0) AS total_tokens
+      FROM traces t LEFT JOIN trace_metrics tm
+        ON tm.project_id = t.project_id AND tm.trace_id = t.id
       WHERE t.project_id = @projectId AND t.session_id = @sessionId AND t.is_deleted = 0`,
     params: { projectId, sessionId },
   });
@@ -91,19 +100,34 @@ app.get("/api/public/sessions/:sessionId", authMiddleware, responseCache(2_000),
     );
   }
 
-  const traceRows = await db.query<Record<string, unknown>>({
-    query: `
-      SELECT id, project_id, name, timestamp, user_id, environment
-             ${includeIo ? ", input, input_codec, input_raw_size, output, output_codec, output_raw_size" : ""}
-      FROM traces
-      WHERE project_id = @projectId
-        AND session_id = @sessionId
-        AND is_deleted = 0
-      ORDER BY timestamp ASC, id ASC
-      ${paged ? "LIMIT @limit OFFSET @offset" : ""}
-    `,
-    params: { projectId, sessionId, ...(paged ? { limit, offset: (page - 1) * limit } : {}) },
-  });
+  const loadTraceRows = (withIo: boolean) =>
+    db.query<Record<string, unknown>>({
+      query: `
+        SELECT id, project_id, name, timestamp, user_id, environment
+               ${withIo ? ", input, input_codec, input_raw_size, output, output_codec, output_raw_size" : ""}
+        FROM traces
+        WHERE project_id = @projectId
+          AND session_id = @sessionId
+          AND is_deleted = 0
+        ORDER BY timestamp ASC, id ASC
+        ${paged ? "LIMIT @limit OFFSET @offset" : ""}
+      `,
+      params: { projectId, sessionId, ...(paged ? { limit, offset: (page - 1) * limit } : {}) },
+    });
+  let traceRows: Record<string, unknown>[];
+  try {
+    traceRows = await loadTraceRows(includeIo);
+  } catch (error) {
+    if (includeIo && (error as { code?: unknown } | null)?.code === "RESULT_LIMIT") {
+      clearTelemetryQueryFailure();
+      logger.warn("[lite-server] session traces IO limit exceeded; retrying without IO");
+      includeIo = false;
+      traceIoLoaded = false;
+      traceRows = await loadTraceRows(false);
+    } else {
+      throw error;
+    }
+  }
 
   const traceIds = traceRows.map((t) => String(t.id));
   const placeholders = traceIds.map((_, i) => `@id${i}`).join(",");
@@ -138,10 +162,20 @@ app.get("/api/public/sessions/:sessionId", authMiddleware, responseCache(2_000),
   // populated.
   type ApiObservation = ReturnType<typeof transformDbToApiObservation>;
   const observationsByTraceId = new Map<string, ApiObservation[]>();
-  const batchedObs =
-    includeObservations && traceIds.length > 0
-      ? await liteGetObservationsForTraces(projectId, traceIds, includeIo)
-      : new Map();
+  let batchedObs: Awaited<ReturnType<typeof liteGetObservationsForTraces>> = new Map();
+  if (includeObservations && traceIds.length > 0) {
+    try {
+      batchedObs = await liteGetObservationsForTraces(projectId, traceIds, includeIo);
+    } catch (error) {
+      if (includeIo && (error as { code?: unknown } | null)?.code === "RESULT_LIMIT") {
+        clearTelemetryQueryFailure();
+        logger.warn("[lite-server] session observations IO limit exceeded; retrying without IO");
+        batchedObs = await liteGetObservationsForTraces(projectId, traceIds, false);
+      } else {
+        throw error;
+      }
+    }
+  }
   for (const [tid, records] of batchedObs) {
     observationsByTraceId.set(
       tid,
@@ -181,8 +215,8 @@ app.get("/api/public/sessions/:sessionId", authMiddleware, responseCache(2_000),
       name: t.name,
       timestamp: toIso(t.timestamp),
       userId: t.user_id ?? null,
-      input: includeIo ? parseJsonValue(t.input) : null,
-      output: includeIo ? parseJsonValue(t.output) : null,
+      input: traceIoLoaded ? parseJsonValue(t.input) : null,
+      output: traceIoLoaded ? parseJsonValue(t.output) : null,
       latency: metrics?.latency ?? null,
       totalCost: metrics?.totalCost ?? null,
       promptTokens: metrics?.promptTokens ?? 0,

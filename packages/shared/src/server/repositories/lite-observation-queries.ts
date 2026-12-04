@@ -1,5 +1,6 @@
 import { getTelemetryDB } from "../adapters";
 import { readIoText } from "../adapters/io-read";
+import { clearTelemetryQueryFailure } from "../adapters/telemetry-query-context";
 import { logger } from "../logger";
 import type { FilterList } from "../queries/clickhouse-sql/clickhouse-filter";
 import type { ObservationRecordReadType } from "./definitions";
@@ -332,6 +333,14 @@ export async function liteGetObservationsTable(
       cost_details: toUsageRecord(row.cost_details),
     })) as ObservationRecordReadType[];
   } catch (error) {
+    // 与 traces 列表一致：整页 IO 超过解码预算时降级为不带正文的查询，
+    // 而不是让整个列表请求失败。正文仍可通过详情接口获取。
+    // 用错误码而不是 instanceof：reader worker 与调用方可能来自不同的构建产物。
+    if (includeIO && (error as { code?: unknown } | null)?.code === "RESULT_LIMIT") {
+      clearTelemetryQueryFailure();
+      logger.warn("[liteGetObservationsTable] IO result limit exceeded; retrying without IO");
+      return liteGetObservationsTable(projectId, limit, page, filter, false);
+    }
     logger.error("[liteGetObservationsTable] Query failed", error);
     throw error;
   }

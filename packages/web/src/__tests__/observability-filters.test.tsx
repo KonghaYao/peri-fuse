@@ -220,7 +220,7 @@ describe.each(cases)("$path route filters", (testCase) => {
     await waitFor(() => expect(requests).toHaveLength(3));
     expect([...requests[2].searchParams.keys()].sort()).toEqual(
       testCase.path === "/traces"
-        ? ["limit", "orderBy", "page"]
+        ? ["fields", "limit", "orderBy", "page"]
         : testCase.path === "/observations"
           ? ["fields", "limit", "page"]
           : ["limit", "page"],

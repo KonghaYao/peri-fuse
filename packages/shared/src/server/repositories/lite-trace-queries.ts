@@ -1,6 +1,7 @@
 import type { MetadataDomain, TraceDomain } from "../../domain";
 import { getTelemetryDB } from "../adapters";
 import { readIoText } from "../adapters/io-read";
+import { clearTelemetryQueryFailure } from "../adapters/telemetry-query-context";
 import { logger } from "../logger";
 import type { FilterList } from "../queries/clickhouse-sql/clickhouse-filter";
 import { liteBuildFilterWhere } from "./lite-query-filters";
@@ -109,6 +110,14 @@ export async function liteGetTracesTable(opts: LiteTracesTableOpts): Promise<Lit
       metadata: safeJsonParse<MetadataDomain>(row.metadata, {} as MetadataDomain),
     }));
   } catch (error) {
+    // 列表页 IO 可能超过 64MB 解码预算（例如 50 条 × 大 input）。此时降级为
+    // 不读正文的同一查询，保证列表可用；正文由详情/预览接口单独获取。
+    // 用错误码而不是 instanceof：reader worker 与调用方可能来自不同的构建产物。
+    if (opts.includeIO && (error as { code?: unknown } | null)?.code === "RESULT_LIMIT") {
+      clearTelemetryQueryFailure();
+      logger.warn("[liteGetTracesTable] IO result limit exceeded; retrying without IO");
+      return liteGetTracesTable({ ...opts, includeIO: false });
+    }
     logger.error("[liteGetTracesTable] Query failed", error);
     throw error;
   }
