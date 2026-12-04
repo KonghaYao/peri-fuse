@@ -57,6 +57,7 @@ jobs:
         run: |
           pnpm --filter @peri-fuse/shared run build
           pnpm --filter @peri/gateway run build
+          pnpm --filter @peri-fuse/langfuse-mcp run build
           pnpm --filter @peri-fuse/web run build
 
       - name: Build CLI package
